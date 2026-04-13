@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+venv/
+.venv/
+
+# Logs y base de datos
+logs/
+*.log
+data/*.db
+data/*.sqlite
+forex-strategy-lab/data/*.db
+
+# Node / Electron
+node_modules/
+dist/
+.cache/
+
+# Reportes y exports generados
+reportes_output/
+mt4_export/output/
+
+# OS
+.DS_Store
+Thumbs.db

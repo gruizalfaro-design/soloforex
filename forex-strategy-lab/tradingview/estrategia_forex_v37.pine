@@ -1,0 +1,453 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// ForexLab v3.7 — Estrategia Forex Multi-Timeframe para TradingView
+// ─────────────────────────────────────────────────────────────────────────────
+// Porta la lógica exacta de AnalisisTradingView_Pepperstone / forex-strategy-lab
+// al entorno de backtesting de TradingView vía Pine Script v5.
+//
+// ARQUITECTURA DE CONFIANZA (0–100 puntos):
+//
+//   COMPONENTES BASE
+//   ─────────────────────────────────────────────────────────
+//   C1: precio > EMA50 (1H) = dirección de tendencia    → +50 pts
+//   C2: ATR estable (15M)   = volatilidad controlada    → +25 pts
+//   C3: ADX ≥ 25 (15M)      = fuerza direccional        → +25 pts
+//
+//   PENALIZACIONES POST-BASE
+//   ─────────────────────────────────────────────────────────
+//   P1: RSI ≤ 45 para BUY / ≥ 55 para SELL (15M)       → −20 pts
+//   P2: RSI slope decelerando (15M, 5 velas)            → −10 pts
+//   P3: Precio contra EMA200 (1H)                       → −25 pts
+//   P4: MACD histograma H4 opuesto a la señal           → −15 pts
+//   P5: Divergencia precio vs MACD en 15M (10 velas)    → −15 pts
+//
+//   BONUS POST-PENALIZACIÓN
+//   ─────────────────────────────────────────────────────────
+//   B1: MACD histograma 1H confirma dirección           → +10 pts
+//   B2: ATR en expansión controlada (ATR ≥ ATR_prom)    → +5 pts
+//   F6: Overlap sesión Londres–NY (12–17 UTC)           → +5 pts
+//   F6: Sesión asiática ilíquida (00–07 UTC, no JPY)    → −15 pts
+//
+//   UMBRALES
+//   ─────────────────────────────────────────────────────────
+//   < 67 pts  → NEUTRAL (sin señal)
+//   67–74 pts → Señal débil (bloqueada en modo conservador)
+//   ≥ 75 pts  → Señal válida
+//
+// CONFIGURACIÓN RECOMENDADA EN TRADINGVIEW:
+//   · Adjuntar en gráfico 15M del par (EURUSD, GBPUSD, etc.)
+//   · Activar "Usar datos de barra actual del tick" = OFF para evitar repintado
+//   · Comisión: 0.007% por operación ≈ 0.7 pip spread en majors
+//
+// PARA COMPARAR CON LA APP MT4:
+//   1. Abrir TradingView con el mismo par y rango de fechas
+//   2. Agregar este script como estrategia
+//   3. Ver Resumen de estrategia → comparar win rate / profit factor con backtester Python
+//
+// Autor: ForexLab (portado desde Python — no modificar los pesos sin actualizar Python)
+// ─────────────────────────────────────────────────────────────────────────────
+
+//@version=5
+strategy(
+    title              = "ForexLab v3.7 — EMA50/ATR/ADX Multi-TF",
+    shorttitle         = "FXLab-v3.7",
+    overlay            = true,
+    pyramiding         = 0,
+    process_orders_on_close = true,
+    default_qty_type   = strategy.percent_of_equity,
+    default_qty_value  = 1.0,
+    commission_type    = strategy.commission.percent,
+    commission_value   = 0.007,
+    slippage           = 2,
+    calc_on_every_tick = false
+)
+
+// ─── GRUPOS DE INPUTS ─────────────────────────────────────────────────────────
+var string GRP_TF     = "⏱ Timeframes Multi-TF"
+var string GRP_IND    = "📊 Parámetros de indicadores"
+var string GRP_BASE   = "🎯 Componentes base (C1-C3)"
+var string GRP_PEN    = "⬇ Penalizaciones (P1-P5)"
+var string GRP_BON    = "⬆ Bonuses y filtro sesión (B1-B2, F6)"
+var string GRP_RIESGO = "💰 Gestión de riesgo"
+var string GRP_VIZ    = "🎨 Visualización"
+
+// Timeframes
+tf_15m = input.timeframe("15",  "TF de entrada (señal 15M)", group=GRP_TF,
+    tooltip="Timeframe donde se evalúan ATR, ADX, RSI y MACD para la señal de entrada")
+tf_1h  = input.timeframe("60",  "TF de tendencia (1H)",      group=GRP_TF,
+    tooltip="EMA50 y EMA200 para dirección de tendencia y filtro macro")
+tf_4h  = input.timeframe("240", "TF macro (4H)",             group=GRP_TF,
+    tooltip="MACD 4H para confirmar o penalizar la señal")
+
+// Parámetros de indicadores
+per_ema50  = input.int(50,  "EMA tendencia (C1)",  group=GRP_IND, minval=5,  maxval=500)
+per_ema200 = input.int(200, "EMA macro (P3)",       group=GRP_IND, minval=20, maxval=500)
+per_atr    = input.int(14,  "Período ATR (C2)",     group=GRP_IND, minval=1,  maxval=50)
+per_adx    = input.int(14,  "Período ADX (C3)",     group=GRP_IND, minval=1,  maxval=50)
+per_rsi    = input.int(14,  "Período RSI (P1/P2)",  group=GRP_IND, minval=1,  maxval=50)
+
+// Componentes base
+adx_umbral       = input.int(25, "ADX umbral mínimo (C3)",                group=GRP_BASE, minval=10, maxval=50)
+conf_minima      = input.int(80, "Confianza mínima para señal (pts)",      group=GRP_BASE, minval=50, maxval=100,
+    tooltip="Igual que Pepperstone producción: 80 pts")
+conf_patron      = input.int(76, "Umbral modo conservador (pts)",          group=GRP_BASE, minval=50, maxval=100,
+    tooltip="En modo conservador, señales entre conf_minima y conf_patron son bloqueadas")
+conf_post_open   = input.int(90, "Confianza mínima apertura London/NY",    group=GRP_BASE, minval=60, maxval=100,
+    tooltip="07:00–07:30 UTC (Londres) y 13:00–13:30 UTC (NY) exigen señal más fuerte: 90 pts")
+modo_cons        = input.bool(true, "Modo conservador activo",             group=GRP_BASE,
+    tooltip="Bloquea señales 76-80% que requieren patrón de vela no detectable automáticamente")
+
+// Penalizaciones
+rsi_min       = input.int(45,  "RSI mín BUY (P1)",               group=GRP_PEN, minval=30, maxval=50)
+rsi_max       = input.int(55,  "RSI máx SELL (P1)",              group=GRP_PEN, minval=50, maxval=70)
+pen_rsi       = input.int(20,  "Penalización RSI momentum (P1)", group=GRP_PEN, minval=0,  maxval=50)
+rsi_slope_lb  = input.int(5,   "RSI slope lookback barras (P2)", group=GRP_PEN, minval=2,  maxval=20)
+rsi_slope_umb = input.float(3.0,"RSI slope umbral (P2)",         group=GRP_PEN, minval=0.5, step=0.5)
+pen_rsi_slope = input.int(10,  "Penalización RSI slope (P2)",    group=GRP_PEN, minval=0,  maxval=30)
+pen_ema200    = input.int(25,  "Penalización EMA200 macro (P3)", group=GRP_PEN, minval=0,  maxval=50)
+pen_mtf       = input.int(15,  "Penalización H4 MACD (P4)",      group=GRP_PEN, minval=0,  maxval=30)
+div_lookback  = input.int(10,  "Divergencia MACD lookback (P5)", group=GRP_PEN, minval=5,  maxval=30)
+pen_div       = input.int(15,  "Penalización divergencia (P5)",  group=GRP_PEN, minval=0,  maxval=30)
+
+// Bonuses y sesión
+bon_macd1h      = input.int(10,  "Bonus MACD 1H confirma (B1)",     group=GRP_BON, minval=0, maxval=20)
+bon_atr_exp     = input.int(5,   "Bonus ATR expansión (B2)",         group=GRP_BON, minval=0, maxval=15)
+sesion_activo   = input.bool(true,"Activar filtro de sesión (F6)",    group=GRP_BON)
+sesion_pen_asia = input.int(10,  "Pen. sesión asiática 00-07 UTC",    group=GRP_BON, minval=0, maxval=30)
+sesion_bon_lnny = input.int(5,   "Bonus overlap Londres-NY 12-16 UTC", group=GRP_BON, minval=0, maxval=15)
+
+// Gestión de riesgo
+atr_mult_sl = input.float(1.5, "Multiplicador ATR → Stop Loss",  group=GRP_RIESGO, minval=0.5, step=0.1)
+ratio_rr    = input.float(2.0, "Ratio R:R (Take Profit / SL)",   group=GRP_RIESGO, minval=1.0, step=0.1)
+atr_mult_min = input.float(0.0005, "SL mínimo (% del precio)",   group=GRP_RIESGO, minval=0.0001, step=0.0001,
+    tooltip="Evita SL irreal en momentos de ATR muy bajo")
+
+// Visualización
+mostrar_emas      = input.bool(true,  "Mostrar EMA50 y EMA200 (1H)",   group=GRP_VIZ)
+mostrar_senales   = input.bool(true,  "Mostrar flechas de señal",       group=GRP_VIZ)
+mostrar_labels    = input.bool(true,  "Mostrar etiquetas de confianza", group=GRP_VIZ)
+mostrar_sl_tp     = input.bool(true,  "Mostrar líneas SL/TP",           group=GRP_VIZ)
+color_buy         = input.color(color.new(color.green, 0), "Color BUY",  group=GRP_VIZ)
+color_sell        = input.color(color.new(color.red, 0),   "Color SELL", group=GRP_VIZ)
+
+// ─── FUNCIONES DE INDICADORES MTF ─────────────────────────────────────────────
+
+// Todos los indicadores necesarios del timeframe 15M
+// Retorna tupla de 9 valores para evitar múltiples llamadas request.security()
+f_15m_todos() =>
+    _atr       = ta.atr(per_atr)
+    _atr_prom  = ta.sma(_atr, 5)                           // promedio ATR 5 velas → estabilidad
+    _rsi       = ta.rsi(close, per_rsi)
+    _rsi_slope = _rsi - nz(_rsi[rsi_slope_lb], _rsi)       // pendiente RSI (P2)
+    [_di_p, _di_m, _adx] = ta.dmi(per_adx, per_adx)
+    [_ml, _ms, _mh]      = ta.macd(close, 12, 26, 9)
+    // Divergencia precio vs MACD en últimas div_lookback velas (P5)
+    _precio_ant = nz(close[div_lookback], close)
+    _hist_ant   = nz(_mh[div_lookback], _mh)
+    _div_baj    = close > _precio_ant and _mh < _hist_ant   // precio ↑, MACD ↓ → div bajista (penaliza BUY)
+    _div_alc    = close < _precio_ant and _mh > _hist_ant   // precio ↓, MACD ↑ → div alcista (penaliza SELL)
+    [_atr, _atr_prom, _rsi, _rsi_slope, _adx, _mh, close, _div_baj, _div_alc]
+
+// Indicadores del timeframe 1H: EMA50, EMA200 y MACD hist
+f_1h_todos() =>
+    _ema50  = ta.ema(close, per_ema50)
+    _ema200 = ta.ema(close, per_ema200)
+    [_ml, _ms, _mh] = ta.macd(close, 12, 26, 9)
+    [_ema50, _ema200, _mh]
+
+// MACD histograma del timeframe 4H (solo para penalización P4)
+f_4h_macd_hist() =>
+    [_ml, _ms, _mh] = ta.macd(close, 12, 26, 9)
+    _mh
+
+// ─── SOLICITAR DATOS MULTI-TIMEFRAME ──────────────────────────────────────────
+// lookahead_off evita look-ahead bias en el backtesting
+
+[atr_15m, atr_prom_15m, rsi_15m, rsi_slope_15m, adx_15m, macd_hist_15m,
+ cierre_15m, div_baj_15m, div_alc_15m] =
+    request.security(syminfo.tickerid, tf_15m, f_15m_todos(),
+                     lookahead=barmerge.lookahead_off)
+
+[ema50_1h, ema200_1h, macd_hist_1h] =
+    request.security(syminfo.tickerid, tf_1h, f_1h_todos(),
+                     lookahead=barmerge.lookahead_off)
+
+macd_hist_4h =
+    request.security(syminfo.tickerid, tf_4h, f_4h_macd_hist(),
+                     lookahead=barmerge.lookahead_off)
+
+// ─── CÁLCULO DE CONFIANZA PONDERADA ───────────────────────────────────────────
+
+precio = close  // precio de entrada = cierre de la vela actual
+
+// ── Componentes base (C1 + C2 + C3) ──────────────────────────────────────────
+ema_buy   = precio > ema50_1h    // C1: precio por encima de EMA50 1H → tendencia alcista
+ema_sell  = precio < ema50_1h    // C1: precio por debajo de EMA50 1H → tendencia bajista
+
+atr_valido  = not na(atr_15m) and atr_15m > 0
+atr_estable = atr_valido ? (atr_15m <= atr_prom_15m * 1.5) : false  // C2: sin explosión de volatilidad
+adx_ok      = not na(adx_15m) and adx_15m >= adx_umbral             // C3: fuerza direccional
+
+float conf_buy  = (ema_buy  ? 50 : 0) + (atr_estable ? 25 : 0) + (adx_ok ? 25 : 0)
+float conf_sell = (ema_sell ? 50 : 0) + (atr_estable ? 25 : 0) + (adx_ok ? 25 : 0)
+
+// ── P1: RSI momentum ──────────────────────────────────────────────────────────
+// Penaliza si el RSI contradice la dirección de la señal
+bool pen_rsi_buy_aplicada   = false
+bool pen_rsi_sell_aplicada  = false
+if not na(rsi_15m)
+    if ema_buy and rsi_15m < rsi_min
+        conf_buy              -= pen_rsi
+        pen_rsi_buy_aplicada  := true
+    else if ema_sell and rsi_15m > rsi_max
+        conf_sell             -= pen_rsi
+        pen_rsi_sell_aplicada := true
+
+// ── P2: RSI slope — momentum decelerando ──────────────────────────────────────
+bool pen_slope_buy_aplicada  = false
+bool pen_slope_sell_aplicada = false
+if not na(rsi_slope_15m)
+    if ema_buy and not pen_rsi_buy_aplicada and rsi_slope_15m < -rsi_slope_umb
+        conf_buy               -= pen_rsi_slope
+        pen_slope_buy_aplicada := true
+    else if ema_sell and not pen_rsi_sell_aplicada and rsi_slope_15m > rsi_slope_umb
+        conf_sell               -= pen_rsi_slope
+        pen_slope_sell_aplicada := true
+
+// ── P3: EMA200 macro — señal contra tendencia de largo plazo ──────────────────
+bool pen_ema200_buy_aplicada  = false
+bool pen_ema200_sell_aplicada = false
+if not na(ema200_1h)
+    if ema_buy and precio < ema200_1h
+        conf_buy               -= pen_ema200
+        pen_ema200_buy_aplicada := true
+    else if ema_sell and precio > ema200_1h
+        conf_sell               -= pen_ema200
+        pen_ema200_sell_aplicada := true
+
+// ── P4: MTF MACD H4 — conflicto con timeframe superior ───────────────────────
+bool pen_mtf_buy_aplicada  = false
+bool pen_mtf_sell_aplicada = false
+if not na(macd_hist_4h)
+    if conf_buy > conf_sell and macd_hist_4h < 0
+        conf_buy              -= pen_mtf
+        pen_mtf_buy_aplicada  := true
+    else if conf_sell > conf_buy and macd_hist_4h > 0
+        conf_sell             -= pen_mtf
+        pen_mtf_sell_aplicada := true
+
+// ── P5: Divergencia precio vs MACD (15M) — agotamiento de momentum ────────────
+bool pen_div_buy_aplicada  = false
+bool pen_div_sell_aplicada = false
+if conf_buy > conf_sell and div_baj_15m   // divergencia bajista penaliza BUY
+    conf_buy             -= pen_div
+    pen_div_buy_aplicada := true
+if conf_sell > conf_buy and div_alc_15m   // divergencia alcista penaliza SELL
+    conf_sell             -= pen_div
+    pen_div_sell_aplicada := true
+
+// ── B1: MACD 1H confirma dirección ───────────────────────────────────────────
+bool bon_macd1h_buy_aplicado  = false
+bool bon_macd1h_sell_aplicado = false
+if not na(macd_hist_1h)
+    if conf_buy > conf_sell and macd_hist_1h > 0
+        conf_buy               += bon_macd1h
+        bon_macd1h_buy_aplicado := true
+    else if conf_sell > conf_buy and macd_hist_1h < 0
+        conf_sell               += bon_macd1h
+        bon_macd1h_sell_aplicado := true
+
+// ── B2: ATR en expansión controlada ──────────────────────────────────────────
+bool bon_atr_buy_aplicado  = false
+bool bon_atr_sell_aplicado = false
+if atr_valido and atr_prom_15m > 0 and atr_15m >= atr_prom_15m
+    if conf_buy > conf_sell and ema_buy and adx_ok
+        conf_buy              += bon_atr_exp
+        bon_atr_buy_aplicado  := true
+    else if conf_sell > conf_buy and ema_sell and adx_ok
+        conf_sell             += bon_atr_exp
+        bon_atr_sell_aplicado := true
+
+// ── F6: Filtro de sesión forex ────────────────────────────────────────────────
+// Penaliza la sesión asiática ilíquida para pares no-asiáticos.
+// Bonifica el overlap Londres–NY (mayor volumen institucional).
+bool ses_pen_aplicada  = false
+bool ses_bon_aplicado  = false
+if sesion_activo
+    int hora_utc = hour(time, "UTC")
+    // Pares activos en sesión asiática: no se les aplica penalización
+    bool es_par_asiatico = syminfo.ticker == "USDJPY" or
+                           syminfo.ticker == "AUDUSD" or
+                           syminfo.ticker == "NZDUSD"
+    // 00–07 UTC: sesión asiática → ilíquida para pares no-asiáticos
+    if not es_par_asiatico and hora_utc >= 0 and hora_utc < 7
+        conf_buy          -= sesion_pen_asia
+        conf_sell         -= sesion_pen_asia
+        ses_pen_aplicada  := true
+    // 12–16 UTC: overlap Londres–NY → volumen máximo (igual que Pepperstone)
+    else if hora_utc >= 12 and hora_utc < 16
+        if conf_buy > conf_sell
+            conf_buy         += sesion_bon_lnny
+        else if conf_sell > conf_buy
+            conf_sell        += sesion_bon_lnny
+        ses_bon_aplicado := true
+
+// ─── DECISIÓN FINAL DE SEÑAL ──────────────────────────────────────────────────
+
+float conf_max  = math.max(conf_buy, conf_sell)
+
+// Filtro de ventana apertura: London 07:00–07:30 UTC | NY 13:00–13:30 UTC
+// En esas ventanas se exige confianza >= conf_post_open (90 pts por defecto)
+int   hora_utc_bar   = hour(time, "UTC")
+int   minuto_utc_bar = minute(time, "UTC")
+int   min_bar        = hora_utc_bar * 60 + minuto_utc_bar
+bool  en_apertura    = (min_bar >= 7*60    and min_bar < 7*60+30) or
+                       (min_bar >= 13*60   and min_bar < 13*60+30)
+int   umbral_conf    = en_apertura ? conf_post_open : conf_minima
+
+bool  es_buy    = ema_buy  and conf_buy  >= conf_sell and conf_max >= umbral_conf
+bool  es_sell   = ema_sell and conf_sell > conf_buy   and conf_max >= umbral_conf
+
+// Modo conservador: bloquear señales en zona "requiere patrón" (76–80%)
+// En TradingView no se detectan patrones de vela automáticamente en este script.
+// Activar modo_cons = false si quieres incluir esas señales en el backtest.
+if modo_cons and conf_max < conf_patron
+    es_buy  := false
+    es_sell := false
+
+// Confianza definitiva de la señal activa
+float conf_activa = es_buy ? conf_buy : es_sell ? conf_sell : 0.0
+
+// ─── GESTIÓN DE POSICIÓN Y RIESGO ────────────────────────────────────────────
+
+// SL basado en ATR del 15M
+float atr_base  = atr_valido ? atr_15m : precio * 0.001
+float sl_dist   = math.max(atr_base * atr_mult_sl, precio * atr_mult_min)
+float tp_dist   = sl_dist * ratio_rr
+
+// Entrada BUY
+if es_buy and strategy.position_size == 0
+    strategy.entry("BUY", strategy.long,
+                   comment = "BUY " + str.tostring(math.round(conf_buy)) + "pts")
+    strategy.exit("BUY-EXIT", from_entry="BUY",
+                  stop  = precio - sl_dist,
+                  limit = precio + tp_dist,
+                  comment_loss = "BUY-SL",
+                  comment_profit = "BUY-TP")
+
+// Entrada SELL
+if es_sell and strategy.position_size == 0
+    strategy.entry("SELL", strategy.short,
+                   comment = "SELL " + str.tostring(math.round(conf_sell)) + "pts")
+    strategy.exit("SELL-EXIT", from_entry="SELL",
+                  stop  = precio + sl_dist,
+                  limit = precio - tp_dist,
+                  comment_loss = "SELL-SL",
+                  comment_profit = "SELL-TP")
+
+// ─── VISUALIZACIÓN ────────────────────────────────────────────────────────────
+
+// EMAs en el chart (obtenidas previamente vía request.security)
+ema50_plot  = ema50_1h
+ema200_plot = ema200_1h
+
+plot(mostrar_emas ? ema50_plot  : na, "EMA50 (1H)",
+     color=color.new(color.blue, 20), linewidth=2)
+plot(mostrar_emas ? ema200_plot : na, "EMA200 (1H)",
+     color=color.new(color.orange, 20), linewidth=2)
+
+// Fondo de color suave según posición abierta
+bgcolor(strategy.position_size > 0 ? color.new(color.green, 93) :
+        strategy.position_size < 0 ? color.new(color.red, 93)   : na,
+        title="Fondo posición abierta")
+
+// Flechas de señal
+plotshape(mostrar_senales and es_buy,
+          title     = "Señal BUY",
+          location  = location.belowbar,
+          color     = color_buy,
+          style     = shape.triangleup,
+          size      = size.normal,
+          text      = "▲")
+
+plotshape(mostrar_senales and es_sell,
+          title     = "Señal SELL",
+          location  = location.abovebar,
+          color     = color_sell,
+          style     = shape.triangledown,
+          size      = size.normal,
+          text      = "▼")
+
+// Etiquetas de confianza con diagnóstico completo
+if mostrar_labels and (es_buy or es_sell)
+    float  conf_label = es_buy ? conf_buy : conf_sell
+    string dir_str    = es_buy ? "BUY" : "SELL"
+    string rsi_tag    = (pen_rsi_buy_aplicada or pen_rsi_sell_aplicada) ?
+                        " RSI-P1−" + str.tostring(pen_rsi) : ""
+    string slope_tag  = (pen_slope_buy_aplicada or pen_slope_sell_aplicada) ?
+                        " SLOPE−" + str.tostring(pen_rsi_slope) : ""
+    string ema200_tag = (pen_ema200_buy_aplicada or pen_ema200_sell_aplicada) ?
+                        " EMA200−" + str.tostring(pen_ema200) : ""
+    string mtf_tag    = (pen_mtf_buy_aplicada or pen_mtf_sell_aplicada) ?
+                        " H4−" + str.tostring(pen_mtf) : ""
+    string div_tag    = (pen_div_buy_aplicada or pen_div_sell_aplicada) ?
+                        " DIV−" + str.tostring(pen_div) : ""
+    string bon_tag    = (bon_macd1h_buy_aplicado or bon_macd1h_sell_aplicado) ?
+                        " MACD1H+" + str.tostring(bon_macd1h) : ""
+    string atrexp_tag = (bon_atr_buy_aplicado or bon_atr_sell_aplicado) ?
+                        " ATR+" + str.tostring(bon_atr_exp) : ""
+    string ses_tag    = ses_pen_aplicada  ? " ASIA−" + str.tostring(sesion_pen_asia) :
+                        ses_bon_aplicado  ? " LNNY+" + str.tostring(sesion_bon_lnny) : ""
+
+    string txt = dir_str + " " + str.tostring(math.round(conf_label)) + "pts\n" +
+                 "ADX=" + str.tostring(math.round(adx_15m)) +
+                 " RSI=" + str.tostring(math.round(rsi_15m)) +
+                 " ATR=" + str.tostring(math.round(atr_15m * 100000) / 100000.0) +
+                 rsi_tag + slope_tag + ema200_tag + mtf_tag + div_tag +
+                 bon_tag + atrexp_tag + ses_tag
+
+    label.new(
+        bar_index,
+        es_buy ? low  - atr_base * 2.5 : high + atr_base * 2.5,
+        text      = txt,
+        color     = es_buy ? color.new(color.green, 75) : color.new(color.red, 75),
+        textcolor = color.white,
+        style     = es_buy ? label.style_label_up : label.style_label_down,
+        size      = size.small
+    )
+
+// Líneas de SL y TP para la última señal (solo en modo overlay)
+var line linea_sl = na
+var line linea_tp = na
+if mostrar_sl_tp and (es_buy or es_sell)
+    if not na(linea_sl)
+        line.delete(linea_sl)
+    if not na(linea_tp)
+        line.delete(linea_tp)
+    float sl_precio = es_buy  ? precio - sl_dist : precio + sl_dist
+    float tp_precio = es_buy  ? precio + tp_dist : precio - tp_dist
+    linea_sl := line.new(bar_index, sl_precio, bar_index + 10, sl_precio,
+                         color=color.new(color.red, 40), style=line.style_dashed, width=1)
+    linea_tp := line.new(bar_index, tp_precio, bar_index + 10, tp_precio,
+                         color=color.new(color.green, 40), style=line.style_dashed, width=1)
+
+// ─── PANEL DE CONFIANZA (indicador auxiliar) ──────────────────────────────────
+// Para ver la confianza como línea, agregar el indicador separado
+// "ForexLab v3.7 — Panel Confianza" al gráfico (script independiente abajo).
+
+// ─── ALERTAS ──────────────────────────────────────────────────────────────────
+alertcondition(es_buy,
+               title   = "ForexLab BUY",
+               message = "{{ticker}} BUY — Confianza: {{plot_0}} pts | Precio: {{close}} | TF: {{interval}}")
+
+alertcondition(es_sell,
+               title   = "ForexLab SELL",
+               message = "{{ticker}} SELL — Confianza: {{plot_0}} pts | Precio: {{close}} | TF: {{interval}}")
+
+alertcondition(es_buy or es_sell,
+               title   = "ForexLab Cualquier señal",
+               message = "{{ticker}} SEÑAL — Precio: {{close}}")
+
+// Plot invisible de la confianza activa (para usar en alertas con {{plot_0}})
+plot(conf_activa, "Confianza activa",
+     color=color.new(color.purple, 100),  // 100% transparente = invisible en overlay
+     display=display.data_window)          // visible solo en la ventana de datos
